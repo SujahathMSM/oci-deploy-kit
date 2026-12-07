@@ -1,0 +1,9 @@
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+terraform/backend.tf
+terraform/.terraform.lock.hcl.bak
+*.pem
+*_key
+*_key.pub

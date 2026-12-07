@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars is git-ignored.
+
+region           = "ap-mumbai-1"
+compartment_ocid = "ocid1.tenancy.oc1..xxxxxxxx"
+
+# Always Free ARM (default). If you hit "Out of host capacity", try another
+# availability_domain_index, or fall back to x86 paid from your credits:
+#   shape = "VM.Standard.E4.Flex"  ocpus = 1  memory_gbs = 8
+#   (then set the repo variable IMAGE_PLATFORM to linux/amd64)
+shape      = "VM.Standard.A1.Flex"
+ocpus      = 2
+memory_gbs = 12
+
+admin_ssh_public_key  = "ssh-ed25519 AAAA... you@laptop"
+deploy_ssh_public_key = "ssh-ed25519 AAAA... github-deploy"
+
+# Leave empty for an instant https://<ip>.sslip.io URL.
+domain     = ""
+acme_email = ""
+
+app_port    = 8080
+health_path = "/healthz"

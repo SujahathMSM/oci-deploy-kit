@@ -1,0 +1,61 @@
+#cloud-config
+# Runs once, on the server's first boot. Nobody needs to SSH in to set it up.
+
+package_update: true
+package_upgrade: false
+packages:
+  - docker.io
+  - caddy
+  - curl
+
+users:
+  - default # keeps the 'ubuntu' admin user and its key from instance metadata
+  - name: deploy
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ${deploy_ssh_public_key}
+    # CI can run exactly one command as root: the deploy script.
+    sudo: "ALL=(root) NOPASSWD: /usr/local/bin/deploy-app"
+
+write_files:
+  - path: /usr/local/bin/deploy-app
+    owner: root:root
+    permissions: "0755"
+    encoding: b64
+    content: ${deploy_script_b64}
+
+  - path: /etc/deploy-app.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      DOMAIN="${domain}"
+      ACME_EMAIL="${acme_email}"
+      APP_PORT="${app_port}"
+      HEALTH_PATH="${health_path}"
+
+  # Runtime env vars for the app (DATABASE_URL, API keys...). Edit as root.
+  - path: /etc/deploy-app.env
+    owner: root:root
+    permissions: "0600"
+    content: |
+      # KEY=value, one per line
+
+  - path: /etc/ssh/sshd_config.d/60-deploykit.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+
+runcmd:
+  # Oracle's Ubuntu images ship iptables rules that REJECT everything except SSH,
+  # even when the cloud security list allows it. Open 80/443 and persist.
+  - iptables -I INPUT 1 -p tcp -m state --state NEW --dport 80 -j ACCEPT
+  - iptables -I INPUT 1 -p tcp -m state --state NEW --dport 443 -j ACCEPT
+  - command -v netfilter-persistent >/dev/null && netfilter-persistent save || true
+  - systemctl reload ssh || systemctl reload sshd || true
+  - systemctl enable --now docker
+  - systemctl enable caddy
+  - /usr/local/bin/deploy-app init

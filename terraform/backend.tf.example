@@ -1,0 +1,28 @@
+# Remote state in OCI Object Storage via its S3-compatible API.
+#
+# One-time setup:
+#   1. Create a bucket, e.g. "tfstate" (Object Storage > Buckets). Enable versioning.
+#   2. Profile > Customer secret keys > Generate. Export them:
+#        export AWS_ACCESS_KEY_ID=...  AWS_SECRET_ACCESS_KEY=...
+#   3. Find your namespace: oci os ns get
+#   4. Copy this file to backend.tf, fill in <namespace> and region, then:
+#        terraform init -migrate-state
+
+terraform {
+  backend "s3" {
+    bucket = "tfstate"
+    key    = "oci-deploy-kit/terraform.tfstate"
+    region = "ap-mumbai-1"
+
+    endpoints = {
+      s3 = "https://<namespace>.compat.objectstorage.ap-mumbai-1.oraclecloud.com"
+    }
+
+    skip_region_validation      = true
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
+    skip_metadata_api_check     = true
+    skip_s3_checksum            = true
+    use_path_style              = true
+  }
+}

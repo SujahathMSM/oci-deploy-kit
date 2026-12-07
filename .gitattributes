@@ -1,0 +1,6 @@
+# Terraform embeds these files into the server's first-boot config from your
+# Windows working copy. CRLF line endings would break bash on the server.
+*.sh     text eol=lf
+*.tftpl  text eol=lf
+*.py     text eol=lf
+Dockerfile text eol=lf
