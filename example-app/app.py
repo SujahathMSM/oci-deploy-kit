@@ -18,7 +18,8 @@ PAGE = """<!doctype html>
   body{{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem;color:#222}}
   code{{background:#f2f2f2;padding:.1rem .3rem;border-radius:4px}}
 </style></head><body>
-<h1>It's live.</h1>
+<h1>It's live. - V2</h1>
+<h2>I am deploying the version 2</h2>
 <p>This page went from <code>git push</code> to HTTPS without anyone touching the server.</p>
 <p>Version <code>{version}</code> on <code>{arch}</code>, started {started}.</p>
 </body></html>"""
