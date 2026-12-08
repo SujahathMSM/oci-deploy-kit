@@ -36,7 +36,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/healthz":
-            self._send(200, json.dumps({"status": "ok", "version": VERSION}), "application/json")
+            self._send(500, json.dumps({"status": "ok", "version": VERSION}), "application/json")
         elif self.path == "/":
             html = PAGE.format(version=VERSION, arch=platform.machine(), started=STARTED)
             self._send(200, html, "text/html; charset=utf-8")
