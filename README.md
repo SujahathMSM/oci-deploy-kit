@@ -1,93 +1,250 @@
 # oci-deploy-kit
 
-From a GitHub repo to a live HTTPS site on Oracle Cloud, with automatic deploys on every push.
+**From `git push` to a live HTTPS site on Oracle Cloud, with zero-downtime deploys and a health-checked rollback.**
 
-```
-git push → GitHub Actions builds image → GHCR → server pulls it → health check → Caddy serves https://yourapp.com
+Terraform builds the server, cloud-init sets it up on first boot, Caddy handles HTTPS, and GitHub Actions deploys every push to `main`. A broken release is caught by its health check and never reaches users.
+
+**Live demo:** https://68-233-115-151.sslip.io  ·  **Video (53 s):** [docs/demo.mp4](docs/demo.mp4)
+
+[![Demo: terraform apply, first deploy, V2 update, rollback and a blocked broken release](docs/demo.gif)](docs/demo.mp4)
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph once["Once: terraform apply (from your laptop)"]
+        TF[terraform apply] --> OCI[Oracle Cloud API]
+        OCI --> NET[VCN, firewall,<br/>reserved IP, VM]
+        NET --> CI[cloud-init:<br/>Docker, Caddy, deploy user]
+    end
+
+    subgraph push["Every git push to main"]
+        GP[git push] --> BUILD[GitHub Actions<br/>build image]
+        BUILD --> GHCR[(GHCR<br/>tagged by commit)]
+        GHCR --> DEPLOY[deploy-app over SSH<br/>start idle slot]
+        DEPLOY --> HC{Health check<br/>/healthz}
+        HC -- pass --> CADDY[Caddy switches<br/>HTTPS traffic]
+        HC -- fail --> KEEP[Old release<br/>keeps serving]
+    end
+
+    CI -. installs .-> DEPLOY
+    CADDY --> USER([Visitor])
 ```
 
-| Piece | What it does |
+| Step | What happens | Where |
+|---|---|---|
+| 1. Infrastructure | `terraform apply` creates the network, firewall rules, a VM and a reserved public IP. Delete and rebuild it identically in minutes. | `terraform/` |
+| 2. First boot | cloud-init installs Docker and Caddy, opens ports 80/443 in Oracle's host firewall, creates a locked-down `deploy` user, and turns off password SSH. | `terraform/cloud-init.yaml.tftpl` |
+| 3. HTTPS | Caddy gets and renews a Let's Encrypt certificate on its own. With no domain set, it uses `<ip>.sslip.io`. | `server/deploy-app.sh` |
+| 4. Deploy | Each push builds a Docker image, tags it with the commit SHA, pushes it to GHCR, then SSHes in and runs `deploy-app`. | `.github/workflows/deploy.yml` |
+| 5. Blue/green | The new release starts in the idle slot (blue on :8081, green on :8082). Caddy switches only after `/healthz` passes. The previous release is kept stopped for instant rollback. | `server/deploy-app.sh` |
+
+---
+
+## Proof it works
+
+All three tests below ran on the live server.
+
+### 1. Zero-downtime update
+
+Pushing V2 started it in the green slot. It passed its health check, and Caddy switched traffic, with no downtime.
+
+| Before (blue) | After push (green) |
 |---|---|
-| `terraform/` | Network, firewall, VM and a reserved public IP. `terraform apply` builds it all; `-replace` rebuilds the server identically and the IP moves with it. |
-| `terraform/cloud-init.yaml.tftpl` | First boot: installs Docker and Caddy, opens 80/443 in Oracle's host firewall, creates a locked-down `deploy` user, disables password SSH. |
-| `server/deploy-app.sh` | Blue/green deploys: new release starts in the idle slot, must pass `/healthz`, then Caddy switches. A failed release never goes live. `rollback` switches back in seconds. |
-| `.github/workflows/deploy.yml` | Builds the image (ARM or x86), tags it with the commit SHA, pushes to GHCR and calls the deploy script over SSH. |
-| `example-app/` | A tiny stdlib Python app with `/healthz`, to prove the pipeline end to end. |
+| ![V1 live](docs/images/live-v1.png) | ![V2 live](docs/images/live-v2.png) |
 
-## Costs and the $300 trial credits
+![GitHub Actions deploy job with status output](docs/images/actions-deploy.png)
 
-* The default server (`VM.Standard.A1.Flex`, 2 OCPU / 12 GB ARM, 50 GB disk) fits inside **Always Free** (4 OCPU / 24 GB / 200 GB total). It costs nothing and keeps running after the trial.
-* The trial credits are useful as a fallback: if A1 says *Out of host capacity*, switch to `VM.Standard.E4.Flex` (x86) and it is paid from credits. Paid resources are stopped when the 30-day trial ends unless you upgrade to Pay As You Go (upgrading keeps Always Free resources free).
-* Reserved public IP, VCN, and Object Storage for state are free at this size.
+### 2. Rollback in seconds
 
-## 1. One-time setup on your laptop (PowerShell)
+Real output from the server:
+
+```text
+ubuntu@deploykit:~$ sudo deploy-app status
+blue  port 8081  exited   ghcr.io/sujahathmsm/oci-deploy-kit:97e9723451c9
+green port 8082  running  ghcr.io/sujahathmsm/oci-deploy-kit:0fca00a013a4  <- LIVE
+
+ubuntu@deploykit:~$ sudo deploy-app rollback
+[deploy-app] rolling back to ghcr.io/sujahathmsm/oci-deploy-kit:97e9723451c9 (slot blue)
+[deploy-app] waiting up to 60s for http://127.0.0.1:8081/healthz
+[deploy-app] app-blue is healthy
+[deploy-app] caddy -> 8081 for https://68-233-115-151.sslip.io
+[deploy-app] LIVE: ghcr.io/sujahathmsm/oci-deploy-kit:97e9723451c9 (slot blue)
+```
+
+Running `rollback` again switches forward to the newer release.
+
+### 3. A broken release is blocked
+
+I changed `/healthz` to return 500 and pushed it.
+
+![Diff: /healthz changed from 200 to 500](docs/images/broken-healthcheck-diff.png)
+
+The deploy failed at the health check, so Caddy was never switched and the site stayed on V2. A `git revert` and push restored a clean release.
+
+![Commit and production deployment marked failed](docs/images/deploy-blocked.png)
+
+---
+
+## Repository layout
+
+```text
+.github/workflows/deploy.yml   build -> GHCR -> SSH deploy (copy into any app repo)
+terraform/                     VCN, subnet, security list, VM, reserved IP, cloud-init
+  cloud-init.yaml.tftpl        first-boot setup
+  terraform.tfvars.example     settings template (your real tfvars is git-ignored)
+  backend.tf.example           optional remote state in OCI Object Storage
+server/deploy-app.sh           blue/green deploy, health check, rollback, status, logs
+example-app/                   tiny stdlib Python app with /healthz, for the demo
+docs/                          demo video, GIF and screenshots
+```
+
+---
+
+## Quick start (Windows, PowerShell)
+
+You need an Oracle Cloud account (Free Tier is fine) and a GitHub account.
+
+### 1. Tools and keys
 
 ```powershell
-winget install Hashicorp.Terraform
-winget install Oracle.OCI-CLI          # optional, handy for `oci os ns get`
-oci setup config                        # creates ~/.oci/config + API key; upload the public key in the console
-                                        # (Profile > API keys) if you skip the CLI, create the key there and paste the config it shows
+winget install Hashicorp.Terraform        # then open a new PowerShell window
 
-ssh-keygen -t ed25519 -f $HOME\.ssh\oci_admin   -C "you@laptop"
-ssh-keygen -t ed25519 -f $HOME\.ssh\oci_deploy  -C "github-deploy" -N '""'
+ssh-keygen -t ed25519 -f $HOME\.ssh\oci_admin  -C "you@laptop"     # your login
+ssh-keygen -t ed25519 -f $HOME\.ssh\oci_deploy -C "github-deploy"  # GitHub's key: press Enter twice, no passphrase
 ```
 
-## 2. Create the server
+### 2. Oracle API key
+
+In the Oracle Console, go to **Profile → My profile → API keys → Add API key → Generate API key pair**. Download the private key, then click **Add**. Copy the **Configuration file preview** it shows into `$HOME\.oci\config`, and point `key_file` at the key:
+
+```powershell
+mkdir $HOME\.oci -Force
+move $HOME\Downloads\*.pem $HOME\.oci\oci_api_key.pem
+notepad $HOME\.oci\config          # paste the preview, save as "All files" so it isn't config.txt
+$cfg = "$HOME\.oci\config"
+(Get-Content $cfg) -replace '^key_file=.*', "key_file=$HOME\.oci\oci_api_key.pem" | Set-Content $cfg -Encoding ascii
+```
+
+### 3. Settings
 
 ```powershell
 cd terraform
-copy terraform.tfvars.example terraform.tfvars    # fill in region, compartment, the two .pub keys
+copy terraform.tfvars.example terraform.tfvars
+notepad terraform.tfvars
+```
+
+Fill in `region`, `compartment_ocid` (your tenancy OCID, in quotes), and the two `.pub` keys (`Get-Content $HOME\.ssh\oci_admin.pub`). See [Choosing a server](#choosing-a-server-and-what-it-costs) for `shape`.
+
+### 4. Create the server
+
+```powershell
 terraform init
+terraform plan      # 7 to add
 terraform apply
 ```
 
-Outputs give you `public_ip` and `site_url`. After ~2–3 minutes of first boot, `site_url` shows *"Server is ready. No app deployed yet."* over HTTPS. With an empty `domain`, the URL is `https://<ip-with-dashes>.sslip.io`. To use your own domain, add an `A` record pointing at `public_ip`, set `domain` in tfvars, and rebuild (below).
+After 3–4 minutes, the printed `site_url` shows *"Server is ready. No app deployed yet."* over HTTPS.
 
-Check the first boot if something is off:
+### 5. Connect GitHub
 
-```bash
-ssh -i ~/.ssh/oci_admin ubuntu@<ip>
-sudo cloud-init status --long
-sudo deploy-app status
-```
+In the repo, go to **Settings → Secrets and variables → Actions**.
 
-## 3. Connect the app repo
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `DEPLOY_HOST` | `public_ip` from Terraform |
+| Secret | `DEPLOY_SSH_KEY` | `Get-Content -Raw $HOME\.ssh\oci_deploy \| Set-Clipboard` |
+| Secret | `DEPLOY_KNOWN_HOSTS` | see below |
+| Variable | `IMAGE_PLATFORM` | `linux/amd64` for x86 shapes, `linux/arm64` for A1 |
 
-In the repo you want to deploy (this one works for the demo):
-
-1. Copy `.github/workflows/deploy.yml` into it.
-2. **Settings → Secrets and variables → Actions**
-   * Secrets: `DEPLOY_HOST` = public IP, `DEPLOY_SSH_KEY` = contents of `oci_deploy` (private key), `DEPLOY_KNOWN_HOSTS` = output of `ssh-keyscan -t ed25519 <ip>`
-   * Variables (optional): `IMAGE_PLATFORM` (`linux/amd64` for x86 shapes), `APP_CONTEXT` (folder with the Dockerfile), `BUILD_RUNNER` = `ubuntu-24.04-arm` for fast native ARM builds (free on public repos)
-3. Push to `main`. Watch the Actions tab.
-
-The app must listen on `app_port` (default 8080) and answer `GET /healthz` with 2xx. Both are Terraform variables.
-
-App secrets (`DATABASE_URL` and so on) go in `/etc/deploy-app.env` on the server, one `KEY=value` per line, picked up on the next deploy.
-
-## Day-2 commands
-
-```bash
-sudo deploy-app status      # which slot is live, which image
-sudo deploy-app logs 200
-sudo deploy-app rollback    # back to the previous release
-```
-
-Rebuild the server from scratch (same IP, same config, ~5 minutes), then re-run the last workflow:
+Windows' `ssh-keyscan` can't negotiate with Ubuntu 24.04. Read the host key from the server instead:
 
 ```powershell
-terraform apply -replace=oci_core_instance.app
+$k = ssh -i $HOME\.ssh\oci_admin ubuntu@<ip> "cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub"
+"<ip> $k" | Set-Clipboard
 ```
 
-Tear everything down: `terraform destroy`.
+### 6. Push
 
-## Remote state (recommended before using this for clients)
+Run `git init` in the **repo root**, not in `terraform/`. Otherwise `.gitignore` doesn't apply and your tfvars and state would be committed.
 
-See `terraform/backend.tf.example` — stores state in an OCI Object Storage bucket through the S3-compatible API, so losing your laptop doesn't lose the ability to manage the server.
+```powershell
+git init; git add .; git status     # terraform.tfvars, *.tfstate and .terraform/ must NOT be listed
+git commit -m "Initial commit"; git branch -M main
+git remote add origin https://github.com/<you>/oci-deploy-kit.git
+git push -u origin main
+```
 
-## Security notes
+The **Actions** tab shows build, then deploy, in about 2 minutes. Then open the site.
 
-* The `deploy` user can run exactly one command as root: `/usr/local/bin/deploy-app`. It validates its arguments.
-* The GitHub job token used to pull private images is sent over SSH stdin, used once, and never written to the server's disk.
-* Containers bind to `127.0.0.1` only; the internet reaches them only through Caddy.
-* SSH is key-only. Port 22 is open to the world by default because GitHub's runner IPs change; tighten `ssh_allowed_cidr` if you deploy from a self-hosted runner.
+To deploy your own app instead, copy `.github/workflows/deploy.yml` into its repo. It needs a `Dockerfile`, must listen on `app_port` (default 8080), and must answer `GET /healthz` with a 2xx.
+
+---
+
+## Choosing a server and what it costs
+
+| Shape | Arch | Cost | Notes |
+|---|---|---|---|
+| `VM.Standard.A1.Flex` (2 OCPU / 12 GB) | ARM | **Always Free** (up to 4 OCPU / 24 GB in total) | Default. Keeps running after the trial. Often "Out of host capacity" in busy regions. |
+| `VM.Standard.E5.Flex` (2 OCPU / 16 GB) | x86 | Roughly $0.10/hour, paid from trial credits | What the live demo runs on. E4 was out of capacity in Hyderabad. |
+
+* On a **Free Trial** account, your card isn't charged unless you upgrade. When the trial ends, paid instances are **reclaimed** and Always Free ones keep running.
+* To move between shapes, change `shape`, `ocpus` and `memory_gbs`, run `terraform apply`, and update `IMAGE_PLATFORM`. The reserved IP stays the same.
+* If one shape is out of capacity, try others without editing files:
+  ```powershell
+  foreach ($s in "VM.Standard.E5.Flex","VM.Standard3.Flex","VM.Standard.E6.Flex") {
+    terraform apply -auto-approve -var "shape=$s"; if ($LASTEXITCODE -eq 0) { "Created with $s"; break }
+  }
+  ```
+  Then put the shape that worked into `terraform.tfvars`.
+
+---
+
+## Day-2 operations
+
+```bash
+sudo deploy-app status          # which slot is live, which image
+sudo deploy-app logs 200        # logs of the live container
+sudo deploy-app rollback        # switch to the other slot's release
+```
+
+* App secrets such as `DATABASE_URL` go in `/etc/deploy-app.env` (`KEY=value` per line). The next deploy picks them up.
+* Rebuild the server from scratch, with the same IP and config: `terraform apply -replace=oci_core_instance.app`, then re-run the last workflow.
+* Tear everything down: `terraform destroy`.
+* Remote state: see `terraform/backend.tf.example`.
+
+---
+
+## Security
+
+* The `deploy` user can run exactly one command as root, `/usr/local/bin/deploy-app`, and it validates its arguments (image references are checked against a strict pattern).
+* The GitHub job token used to pull private images is sent over SSH stdin, used once in a throwaway Docker config, and never stored on the server.
+* Containers bind to `127.0.0.1`, so they're reachable only through Caddy.
+* SSH is key-only, root login is off, and the host key is pinned in CI (`DEPLOY_KNOWN_HOSTS`).
+* `terraform.tfvars`, state files and `.terraform/` are git-ignored. `.gitattributes` forces LF on scripts so Windows checkouts can't break bash on the server.
+
+---
+
+## Lessons learned
+
+These problems all came up while building this:
+
+* **Oracle's Ubuntu images block 80/443 in iptables**, even when the cloud security list allows them. cloud-init opens them and saves the rules.
+* **"Out of host capacity" happens for paid shapes too.** E4 failed in Hyderabad and E5 worked. Keep the shape a variable.
+* **The image architecture must match the server.** An ARM image on x86 fails with `exec format error`, so `IMAGE_PLATFORM` sets the build target.
+* **CRLF line endings break shell scripts.** Terraform embeds `deploy-app.sh` from the Windows working copy, so `.gitattributes` keeps it LF.
+* **A failed deploy must not destroy the rollback target.** The previous release is parked under another name and put back if the new one fails. A test caught this bug before release.
+* **Notepad saves `config` as `config.txt`**, and Windows hides the extension.
+
+---
+
+## Roadmap
+
+- [ ] Remote Terraform state in OCI Object Storage
+- [ ] Switch the demo to the free ARM shape before the trial ends
+- [ ] Custom domain instead of sslip.io
+- [ ] Deploy a real service (an LLM proxy) with the same workflow
+
+Built by Sujahath Siddeek.
